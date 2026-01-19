@@ -24,7 +24,8 @@ If you've used tmux on Linux/macOS and wished you had something similar on Windo
 
 - **Windows-native** — Built specifically for Windows 10/11
 - **Works everywhere** — Windows Terminal, PowerShell, cmd.exe, ConEmu, etc.
-- **No dependencies** — Single binary, just works
+- **Bundled ConPTY** — Includes ConPTY binaries for consistent experience across Windows versions
+- **No dependencies** — Single binary + bundled ConPTY, just works
 - **tmux-compatible** — Same commands, same keybindings, zero learning curve
 - **Aliases included** — Use `psmux`, `pmux`, or `tmux` command, your choice
 
@@ -338,5 +339,8 @@ A: Yes! psmux works great with Windows Terminal, PowerShell, cmd.exe, ConEmu, an
 **Q: Why use psmux instead of Windows Terminal tabs?**  
 A: psmux offers session persistence (detach/reattach), synchronized input to multiple panes, and tmux-compatible keybindings.
 
-**Q: Can I use tmux commands with psmux?**  
+**Q: Can I use tmux commands with psmux?**
 A: Yes! psmux includes `tmux` and `pmux` aliases. Commands like `tmux new-session`, `tmux attach`, `tmux ls` all work.
+
+**Q: Why does psmux bundle ConPTY binaries?**
+A: Windows ConPTY (Console Pseudo Terminal) can have bugs that are fixed in newer versions of the Microsoft Terminal project. By bundling `conpty.dll` and `OpenConsole.exe`, psmux provides a consistent experience regardless of your Windows version, and you get bug fixes without waiting for Windows updates.

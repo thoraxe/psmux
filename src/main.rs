@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::io::BufRead as _;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, PtySystemSelection};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use ratatui::{prelude::*, widgets::*};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -24,8 +24,9 @@ use crossterm::style::Print;
 use serde::{Serialize, Deserialize};
 
 struct Pane {
-    master: Box<dyn MasterPty>,
-    child: Box<dyn portable_pty::Child>,
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
     term: Arc<Mutex<vt100::Parser>>,
     last_rows: u16,
     last_cols: u16,
@@ -2253,9 +2254,7 @@ fn send_control_with_response(line: String) -> io::Result<String> {
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
-    let pty_system = PtySystemSelection::default()
-        .get()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+    let pty_system = native_pty_system();
 
     let mut app = AppState {
         windows: Vec::new(),
@@ -2574,7 +2573,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> 
             let Some(req) = req else { break; };
             match req {
                 CtrlReq::NewWindow => {
-                    let pty_system = PtySystemSelection::default().get().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+                    let pty_system = native_pty_system();
                     create_window(&*pty_system, &mut app)?;
                     resize_all_panes(&mut app);
                 }
@@ -2686,7 +2685,10 @@ fn create_window(pty_system: &dyn portable_pty::PtySystem, app: &mut AppState) -
         }
     });
 
-    let pane = Pane { master: pair.master, child, term, last_rows: size.rows, last_cols: size.cols, id: app.next_pane_id, title: format!("pane %{}", app.next_pane_id) };
+    let writer = pair.master
+        .take_writer()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("take writer error: {e}")))?;
+    let pane = Pane { master: pair.master, writer, child, term, last_rows: size.rows, last_cols: size.cols, id: app.next_pane_id, title: format!("pane %{}", app.next_pane_id) };
     app.next_pane_id += 1;
     app.windows.push(Window { root: Node::Leaf(pane), active_path: vec![], name: format!("win {}", app.windows.len()+1), id: app.next_win_id });
     app.next_win_id += 1;
@@ -2723,9 +2725,7 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                     true
                 }
                 KeyCode::Char('c') => {
-                    let pty_system = PtySystemSelection::default()
-                        .get()
-                        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+                    let pty_system = native_pty_system();
                     create_window(&*pty_system, app)?;
                     true
                 }
@@ -3027,26 +3027,26 @@ fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()> {
         KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Send control character (Ctrl+C = 0x03, Ctrl+D = 0x04, etc.)
             let ctrl_char = (c.to_ascii_lowercase() as u8).wrapping_sub(b'a' - 1);
-            let _ = active.master.write_all(&[ctrl_char]);
+            let _ = active.writer.write_all(&[ctrl_char]);
         }
         KeyCode::Char(c) => {
-            let _ = write!(active.master, "{}", c);
+            let _ = write!(active.writer, "{}", c);
         }
-        KeyCode::Enter => { let _ = write!(active.master, "\r"); }
-        KeyCode::Tab => { let _ = write!(active.master, "\t"); }
-        KeyCode::Backspace => { let _ = write!(active.master, "\x08"); }
-        KeyCode::Esc => { let _ = write!(active.master, "\x1b"); }
-        KeyCode::Left => { let _ = write!(active.master, "\x1b[D"); }
-        KeyCode::Right => { let _ = write!(active.master, "\x1b[C"); }
-        KeyCode::Up => { let _ = write!(active.master, "\x1b[A"); }
-        KeyCode::Down => { let _ = write!(active.master, "\x1b[B"); }
+        KeyCode::Enter => { let _ = write!(active.writer, "\r"); }
+        KeyCode::Tab => { let _ = write!(active.writer, "\t"); }
+        KeyCode::Backspace => { let _ = write!(active.writer, "\x08"); }
+        KeyCode::Esc => { let _ = write!(active.writer, "\x1b"); }
+        KeyCode::Left => { let _ = write!(active.writer, "\x1b[D"); }
+        KeyCode::Right => { let _ = write!(active.writer, "\x1b[C"); }
+        KeyCode::Up => { let _ = write!(active.writer, "\x1b[A"); }
+        KeyCode::Down => { let _ = write!(active.writer, "\x1b[B"); }
         _ => {}
     }
     Ok(())
 }
 
 fn split_active(app: &mut AppState, kind: LayoutKind) -> io::Result<()> {
-    let pty_system = PtySystemSelection::default().get().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+    let pty_system = native_pty_system();
     let size = PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 };
     let pair = pty_system.openpty(size).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("openpty error: {e}")))?;
     let shell_cmd = detect_shell();
@@ -3064,7 +3064,8 @@ fn split_active(app: &mut AppState, kind: LayoutKind) -> io::Result<()> {
             }
         }
     });
-    let new_leaf = Node::Leaf(Pane { master: pair.master, child, term, last_rows: size.rows, last_cols: size.cols, id: app.next_pane_id, title: format!("pane %{}", app.next_pane_id) });
+    let writer = pair.master.take_writer().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("take writer error: {e}")))?;
+    let new_leaf = Node::Leaf(Pane { master: pair.master, writer, child, term, last_rows: size.rows, last_cols: size.cols, id: app.next_pane_id, title: format!("pane %{}", app.next_pane_id) });
     app.next_pane_id += 1;
     let win = &mut app.windows[app.active_idx];
     replace_leaf_with_split(&mut win.root, &win.active_path, kind, new_leaf);
@@ -3122,10 +3123,10 @@ fn handle_mouse(app: &mut AppState, me: crossterm::event::MouseEvent, window_are
         }
         MouseEventKind::Up(MouseButton::Left) => { app.drag = None; }
         MouseEventKind::ScrollUp => {
-            if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(active.master, "\x1b[A"); }
+            if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(active.writer, "\x1b[A"); }
         }
         MouseEventKind::ScrollDown => {
-            if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(active.master, "\x1b[B"); }
+            if let Some(active) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(active.writer, "\x1b[B"); }
         }
         _ => {}
     }
@@ -3165,7 +3166,7 @@ fn execute_command_prompt(app: &mut AppState) -> io::Result<()> {
     if parts.is_empty() { return Ok(()); }
     match parts[0] {
         "new-window" => {
-            let pty_system = PtySystemSelection::default().get().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+            let pty_system = native_pty_system();
             create_window(&*pty_system, app)?;
         }
         "split-window" => {
@@ -4509,7 +4510,7 @@ fn yank_selection(app: &mut AppState) -> io::Result<()> {
 fn paste_latest(app: &mut AppState) -> io::Result<()> {
     if let Some(buf) = app.paste_buffers.last() {
         let win = &mut app.windows[app.active_idx];
-        if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.master, "{}", buf); }
+        if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.writer, "{}", buf); }
     }
     Ok(())
 }
@@ -4699,9 +4700,7 @@ fn focus_pane_by_id(app: &mut AppState, pid: usize) {
     if let Some(p) = found { win.active_path = p; }
 }
 fn run_server(session_name: String) -> io::Result<()> {
-    let pty_system = PtySystemSelection::default()
-        .get()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+    let pty_system = native_pty_system();
 
     let mut app = AppState {
         windows: Vec::new(),
@@ -5607,7 +5606,15 @@ fn run_server(session_name: String) -> io::Result<()> {
                                 .stderr(std::process::Stdio::null())
                                 .spawn()
                                 .ok();
-                            
+                            #[cfg(not(windows))]
+                            let process = std::process::Command::new("sh")
+                                .args(["-c", &cmd])
+                                .stdin(if stdout { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+                                .stdout(if stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                                .ok();
+
                             app.pipe_panes.push(PipePaneState {
                                 pane_id,
                                 process,
@@ -5766,7 +5773,14 @@ fn run_server(session_name: String) -> io::Result<()> {
                             .stderr(std::process::Stdio::piped())
                             .spawn()
                             .ok();
-                        
+                        #[cfg(not(windows))]
+                        let process = std::process::Command::new("sh")
+                            .args(["-c", &command])
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .ok();
+
                         app.mode = Mode::PopupMode {
                             command: command.clone(),
                             output: String::new(),
@@ -6009,7 +6023,7 @@ fn color_to_name(c: vt100::Color) -> String {
 
 fn send_text_to_active(app: &mut AppState, text: &str) -> io::Result<()> {
     let win = &mut app.windows[app.active_idx];
-    if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.master, "{}", text); }
+    if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.writer, "{}", text); }
     Ok(())
 }
 
@@ -6044,22 +6058,22 @@ fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
     let win = &mut app.windows[app.active_idx];
     if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
         match k {
-            "enter" => { let _ = write!(p.master, "\r"); }
-            "tab" => { let _ = write!(p.master, "\t"); }
-            "backspace" => { let _ = write!(p.master, "\x08"); }
-            "esc" => { let _ = write!(p.master, "\x1b"); }
-            "left" => { let _ = write!(p.master, "\x1b[D"); }
-            "right" => { let _ = write!(p.master, "\x1b[C"); }
-            "up" => { let _ = write!(p.master, "\x1b[A"); }
-            "down" => { let _ = write!(p.master, "\x1b[B"); }
-            "pageup" => { let _ = write!(p.master, "\x1b[5~"); }
-            "pagedown" => { let _ = write!(p.master, "\x1b[6~"); }
-            "space" => { let _ = write!(p.master, " "); }
+            "enter" => { let _ = write!(p.writer, "\r"); }
+            "tab" => { let _ = write!(p.writer, "\t"); }
+            "backspace" => { let _ = write!(p.writer, "\x08"); }
+            "esc" => { let _ = write!(p.writer, "\x1b"); }
+            "left" => { let _ = write!(p.writer, "\x1b[D"); }
+            "right" => { let _ = write!(p.writer, "\x1b[C"); }
+            "up" => { let _ = write!(p.writer, "\x1b[A"); }
+            "down" => { let _ = write!(p.writer, "\x1b[B"); }
+            "pageup" => { let _ = write!(p.writer, "\x1b[5~"); }
+            "pagedown" => { let _ = write!(p.writer, "\x1b[6~"); }
+            "space" => { let _ = write!(p.writer, " "); }
             // Control keys: C-c, C-d, C-z, etc.
             s if s.starts_with("C-") && s.len() == 3 => {
                 let c = s.chars().nth(2).unwrap_or('c');
                 let ctrl_char = (c.to_ascii_lowercase() as u8).wrapping_sub(b'a' - 1);
-                let _ = p.master.write_all(&[ctrl_char]);
+                let _ = p.writer.write_all(&[ctrl_char]);
             }
             _ => {}
         }
@@ -6222,8 +6236,8 @@ fn remote_mouse_down(app: &mut AppState, x: u16, y: u16) {
 
 fn remote_mouse_drag(app: &mut AppState, x: u16, y: u16) { let win = &mut app.windows[app.active_idx]; if let Some(d) = &app.drag { adjust_split_sizes(&mut win.root, d, x, y); } }
 
-fn remote_scroll_up(app: &mut AppState) { let win = &mut app.windows[app.active_idx]; if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.master, "\x1b[A"); } }
-fn remote_scroll_down(app: &mut AppState) { let win = &mut app.windows[app.active_idx]; if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.master, "\x1b[B"); } }
+fn remote_scroll_up(app: &mut AppState) { let win = &mut app.windows[app.active_idx]; if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.writer, "\x1b[A"); } }
+fn remote_scroll_down(app: &mut AppState) { let win = &mut app.windows[app.active_idx]; if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) { let _ = write!(p.writer, "\x1b[B"); } }
 
 // New helper functions for tmux compatibility
 
@@ -6330,16 +6344,13 @@ fn rotate_panes(app: &mut AppState, _reverse: bool) {
 fn break_pane_to_window(app: &mut AppState) {
     // This would require extracting the current pane from its split and creating a new window
     // For now, just create a new window
-    let pty_system = match PtySystemSelection::default().get() {
-        Ok(p) => p,
-        Err(_) => return,
-    };
+    let pty_system = native_pty_system();
     let _ = create_window(&*pty_system, app);
 }
 
 fn respawn_active_pane(app: &mut AppState) -> io::Result<()> {
     // Respawn the shell in the active pane
-    let pty_system = PtySystemSelection::default().get().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("pty system error: {e}")))?;
+    let pty_system = native_pty_system();
     let win = &mut app.windows[app.active_idx];
     let Some(pane) = active_pane_mut(&mut win.root, &win.active_path) else { return Ok(()); };
     
@@ -6361,10 +6372,12 @@ fn respawn_active_pane(app: &mut AppState) -> io::Result<()> {
             }
         }
     });
-    
+
+    let writer = pair.master.take_writer().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("take writer error: {e}")))?;
     pane.master = pair.master;
+    pane.writer = writer;
     pane.child = child;
     pane.term = term;
-    
+
     Ok(())
 }

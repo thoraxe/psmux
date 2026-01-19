@@ -34,6 +34,10 @@ desktop.ini
 *.obj
 *.pdb
 
+# Exception: bundled ConPTY binaries
+!assets/windows/conhost/*.exe
+!assets/windows/conhost/*.dll
+
 # Large media files
 *.mp4
 *.avi

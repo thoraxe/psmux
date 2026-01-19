@@ -33,6 +33,9 @@ jobs:
           Copy-Item "target/x86_64-pc-windows-msvc/release/psmux.exe" "$dir/psmux.exe"
           Copy-Item "target/x86_64-pc-windows-msvc/release/pmux.exe" "$dir/pmux.exe"
           Copy-Item "target/x86_64-pc-windows-msvc/release/tmux.exe" "$dir/tmux.exe"
+          # Bundle ConPTY binaries for consistent Windows experience
+          Copy-Item "assets/windows/conhost/conpty.dll" "$dir/conpty.dll"
+          Copy-Item "assets/windows/conhost/OpenConsole.exe" "$dir/OpenConsole.exe"
           Copy-Item "README.md" "$dir/"
           Copy-Item "LICENSE" "$dir/"
           Compress-Archive -Path $dir -DestinationPath "psmux-windows-x86_64.zip"
@@ -77,6 +80,8 @@ jobs:
             - `psmux.exe` - Main executable
             - `pmux.exe` - Alias
             - `tmux.exe` - Alias for tmux compatibility
+            - `conpty.dll` - Bundled ConPTY for consistent experience
+            - `OpenConsole.exe` - Console host from Microsoft Terminal
           draft: false
           prerelease: false
         env:
